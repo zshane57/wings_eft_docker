@@ -9,7 +9,7 @@
 #
 # The server keeps running until you stop it:
 #     docker rm -f flywing-web
-# (the SAM3 weights volume and the build caches are kept)
+# (the SAM3 weights volume, workflow images, and build caches are kept)
 #
 # Usage (PowerShell):
 #   powershell -ExecutionPolicy Bypass -File .\start_web.ps1
@@ -40,6 +40,7 @@ docker run -d --name $Image `
   -v /var/run/docker.sock:/var/run/docker.sock `
   -v "$workPath`:/app/work" `
   -e "WORK_HOST_PATH=$workPath" `
+  -e "FLYWING_REBUILD_IMAGES=$env:FLYWING_REBUILD_IMAGES" `
   -p "127.0.0.1:$Port`:$Port" `
   $Image
 if ($LASTEXITCODE -ne 0) { exit 1 }

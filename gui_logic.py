@@ -8,6 +8,7 @@
 # Used by webserver.py (browser frontend).
 # --------------------------------------------------------------
 
+import csv
 import fnmatch
 import json
 import math
@@ -185,10 +186,157 @@ def image_stem(path):
     return base.replace(" ", "_")
 
 
-def feature_csv_name(contour_csv):
-    """Host-visible combined EFD/LDA export name for a contour sample."""
+def contour_sample_name(contour_csv):
+    """Stable sample identifier derived from its contour CSV filename."""
     stem = image_stem(contour_csv)
     prefix = "contours_coordinates_"
     if stem.startswith(prefix):
         stem = stem[len(prefix):]
-    return f"efd_lda_features_{stem or 'sample'}.csv"
+    return stem or "sample"
+
+
+def feature_csv_name(contour_csv):
+    """Host-visible combined EFD/LDA export name for a contour sample."""
+    return f"efd_lda_features_{contour_sample_name(contour_csv)}.csv"
+
+
+# ----------------------------------------------------------------------------
+# Web feature/classification exports
+# ----------------------------------------------------------------------------
+CLASSIFICATION_COLUMN = "classification_result"
+BATCH_FEATURES_CSV = "efd_lda_features_batch.csv"
+
+
+def classification_label(result):
+    """Return the predicted species from either known or unknown output."""
+    label = result.get("predicted") or result.get("best")
+    if not label and result.get("top3"):
+        label = result["top3"][0][0]
+    if not label:
+        raise ValueError("Could not read the prediction from the output.")
+    return label
+
+
+def _write_csv_atomic(path, header, rows):
+    """Replace a CSV only after its complete replacement has been written."""
+    temporary = path + ".tmp"
+    try:
+        with open(temporary, "w", newline="") as fh:
+            writer = csv.writer(fh, lineterminator="\n")
+            writer.writerow(header)
+            writer.writerows(rows)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.remove(temporary)
+
+
+def append_classification_result(path, result, sample_name=None):
+    """Append the prediction as the final column of a one-sample web export.
+
+    The R exporter remains unchanged: it writes the 107 numeric/metadata
+    columns, then this web-layer function adds the GUIDE prediction. The
+    operation is idempotent so a retry cannot add duplicate result columns.
+    """
+    label = classification_label(result)
+    with open(path, newline="") as fh:
+        reader = csv.reader(fh)
+        try:
+            header = next(reader)
+        except StopIteration as exc:
+            raise ValueError(f"Feature CSV is empty: {path}") from exc
+        rows = list(reader)
+    if len(rows) != 1:
+        raise ValueError(f"Expected one feature row in {path}, got {len(rows)}.")
+    if any(len(row) != len(header) for row in rows):
+        raise ValueError(f"Feature CSV has inconsistent columns: {path}")
+
+    if CLASSIFICATION_COLUMN in header:
+        index = header.index(CLASSIFICATION_COLUMN)
+        if index != len(header) - 1:
+            raise ValueError(f"{CLASSIFICATION_COLUMN} must be the last column.")
+    else:
+        header.append(CLASSIFICATION_COLUMN)
+        rows[0].append("")
+        index = len(header) - 1
+    rows[0][index] = label
+    if sample_name is not None:
+        if "sample_name" not in header:
+            raise ValueError(f"Feature CSV has no sample_name column: {path}")
+        rows[0][header.index("sample_name")] = sample_name
+    _write_csv_atomic(path, header, rows)
+    return label
+
+
+def append_batch_classification_results(path, predictions):
+    """Append ordered GUIDE predictions to an N-row raw batch feature CSV."""
+    with open(path, newline="") as fh:
+        reader = csv.reader(fh)
+        try:
+            header = next(reader)
+        except StopIteration as exc:
+            raise ValueError(f"Feature CSV is empty: {path}") from exc
+        rows = list(reader)
+    if len(rows) != len(predictions):
+        raise ValueError(
+            f"Feature/prediction count mismatch: {len(rows)} rows, "
+            f"{len(predictions)} predictions.")
+    if "sample_name" not in header:
+        raise ValueError(f"Feature CSV has no sample_name column: {path}")
+    if CLASSIFICATION_COLUMN in header:
+        if header[-1] != CLASSIFICATION_COLUMN:
+            raise ValueError(f"{CLASSIFICATION_COLUMN} must be the last column.")
+    else:
+        header.append(CLASSIFICATION_COLUMN)
+        for row in rows:
+            row.append("")
+    sample_index = header.index("sample_name")
+    labels = []
+    for row, prediction in zip(rows, predictions):
+        if len(row) != len(header):
+            raise ValueError(f"Feature CSV has inconsistent columns: {path}")
+        if row[sample_index] != prediction.get("sample_name"):
+            raise ValueError("Feature and prediction sample order does not match.")
+        label = classification_label(prediction)
+        row[-1] = label
+        labels.append(label)
+    _write_csv_atomic(path, header, rows)
+    return labels
+
+
+def combine_feature_csvs(paths, output_path):
+    """Combine successful one-sample exports, preserving upload order."""
+    if not paths:
+        raise ValueError("No successful feature CSVs to combine.")
+    expected_header = None
+    combined_rows = []
+    for path in paths:
+        with open(path, newline="") as fh:
+            reader = csv.reader(fh)
+            try:
+                header = next(reader)
+            except StopIteration as exc:
+                raise ValueError(f"Feature CSV is empty: {path}") from exc
+            rows = list(reader)
+        if not header or header[-1] != CLASSIFICATION_COLUMN:
+            raise ValueError(f"Missing final {CLASSIFICATION_COLUMN} column: {path}")
+        if expected_header is None:
+            expected_header = header
+        elif header != expected_header:
+            raise ValueError(f"Feature CSV schema does not match the batch: {path}")
+        if len(rows) != 1 or len(rows[0]) != len(header):
+            raise ValueError(f"Expected one complete feature row in {path}.")
+        combined_rows.extend(rows)
+    _write_csv_atomic(output_path, expected_header, combined_rows)
+    return len(combined_rows)
+
+
+def available_upload_name(directory, name):
+    """Avoid overwriting same-named files within an uploaded batch."""
+    base, ext = os.path.splitext(name)
+    candidate = name
+    number = 2
+    while os.path.exists(os.path.join(directory, candidate)):
+        candidate = f"{base}_{number}{ext}"
+        number += 1
+    return candidate

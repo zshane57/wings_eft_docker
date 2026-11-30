@@ -84,6 +84,7 @@ RUN Rscript -e " \
 WORKDIR /app
 COPY ["normalisation_scale_rotate_phase.R", "/app/"]
 COPY process_features.R run_workflow.sh /app/
+COPY process_features_batch.R run_workflow_batch.sh parse_guide_batch.py /app/
 COPY lda_loadings_fold_1_dm.txt lda_loadings_fold_1_pa2r.txt /app/
 COPY mean_ld_train_fd_1_dm.rds mean_ld_train_fd_1_pa2r.rds /app/
 COPY dm_testing.csv pa2r_testing.csv /app/
@@ -91,7 +92,7 @@ COPY guide_input/ /app/guide_input/
 # Any sample CSV following the naming convention is baked in at build time:
 # drop new files (contours_coordinates*.csv) into this directory and rebuild.
 COPY contours_coordinates*.csv /app/
-RUN chmod +x /app/run_workflow.sh \
+RUN chmod +x /app/run_workflow.sh /app/run_workflow_batch.sh \
     && rm -f /app/guide_input/*.out /app/guide_input/*prob*.txt /app/guide_input/guide_run.log \
     && rm -f "/app/guide_input/.DS_Store"
 

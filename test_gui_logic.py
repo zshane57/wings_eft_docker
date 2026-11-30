@@ -5,6 +5,7 @@
 #
 #   python3 test_gui_logic.py
 # --------------------------------------------------------------
+import csv
 import json
 import os
 import sys
@@ -146,6 +147,72 @@ check("uses a safe sample basename",
       "efd_lda_features_wing_photo.csv")
 check("non-prefixed CSV still has a name",
       gl.feature_csv_name("sample.csv") == "efd_lda_features_sample.csv")
+
+# ----------------------------------------------------------------------------
+print("web EFD/LDA/classification exports")
+known_result = gl.parse_output(KNOWN)
+unknown_result = gl.parse_output(UNKNOWN)
+check("known classification label", gl.classification_label(known_result) == "B.karnyi")
+check("unknown classification label", gl.classification_label(unknown_result) == "Ch.albiceps")
+
+with tempfile.TemporaryDirectory() as tmp:
+    header = ["sample_name", "species", "family"] + [f"feature_{i}" for i in range(1, 105)]
+    paths = []
+    for index, result in enumerate((known_result, unknown_result), start=1):
+        path = os.path.join(tmp, f"features_{index}.csv")
+        with open(path, "w", newline="") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(header)
+            writer.writerow([f"new_sample_{index}", "C.vicina", "Calliphoridae"] +
+                            [str(i / 1000) for i in range(104)])
+        label = gl.append_classification_result(path, result,
+                                                sample_name=f"sample_{index}")
+        check(f"append label {index}", label == gl.classification_label(result))
+        with open(path, newline="") as fh:
+            exported = list(csv.reader(fh))
+        check(f"web schema {index} is 108 columns", len(exported[0]) == 108)
+        check(f"classification is last {index}",
+              exported[0][-1] == "classification_result" and
+              exported[1][-1] == gl.classification_label(result))
+        check(f"original features unchanged {index}", exported[0][:-1] == header)
+        paths.append(path)
+
+    # Repeating the post-processing must not add a duplicate result column.
+    gl.append_classification_result(paths[0], known_result)
+    with open(paths[0], newline="") as fh:
+        check("append is idempotent", len(next(csv.reader(fh))) == 108)
+
+    combined = os.path.join(tmp, gl.BATCH_FEATURES_CSV)
+    count = gl.combine_feature_csvs(paths, combined)
+    with open(combined, newline="") as fh:
+        rows = list(csv.reader(fh))
+    check("batch combines two successful samples", count == 2 and len(rows) == 3)
+    check("batch preserves upload order",
+          [row[0] for row in rows[1:]] == ["sample_1", "sample_2"])
+    check("batch predictions remain final column",
+          [row[-1] for row in rows[1:]] == ["B.karnyi", "Ch.albiceps"])
+
+    check("unique upload name avoids overwrite",
+          gl.available_upload_name(tmp, "features_1.csv") == "features_1_2.csv")
+
+    raw_batch = os.path.join(tmp, "raw_batch.csv")
+    with open(raw_batch, "w", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(header)
+        writer.writerow(["alpha", "C.vicina", "Calliphoridae"] + list(range(104)))
+        writer.writerow(["beta", "C.vicina", "Calliphoridae"] + list(range(104)))
+    predictions = [
+        {"sample_name": "alpha", "predicted": "B.karnyi"},
+        {"sample_name": "beta", "predicted": "Ch.albiceps"},
+    ]
+    labels = gl.append_batch_classification_results(raw_batch, predictions)
+    with open(raw_batch, newline="") as fh:
+        batch_rows = list(csv.reader(fh))
+    check("batched R export gains one final column",
+          len(batch_rows) == 3 and all(len(row) == 108 for row in batch_rows))
+    check("batched predictions follow feature rows",
+          labels == ["B.karnyi", "Ch.albiceps"] and
+          [row[-1] for row in batch_rows[1:]] == labels)
 
 # ----------------------------------------------------------------------------
 print()

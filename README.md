@@ -42,7 +42,7 @@ Flask container (~325 MB) and opens the workflow in your browser:
     ./start_web.sh        # or:  powershell -ExecutionPolicy Bypass -File .\start_web.ps1
     → http://localhost:8080
 
-The page offers two modes:
+The page offers three modes:
 
 - **Segment a wing photo, then identify it** — upload the photo and press
   **Run**. The image is EXIF-corrected and put into the upright-landscape
@@ -56,14 +56,38 @@ The page offers two modes:
   SAM3 boundary, cyan = YOLOv8 box) and detection-JSON download links.
 - **Classify an existing contour CSV** — upload a `contours_coordinates*.csv`
   and run.
+- **Batch process files** — select up to 100 wing photos and/or contour CSVs.
+  Photos are segmented sequentially in upload order to limit SAM3 memory use.
+  All valid contour CSVs are then processed together in **one R process and
+  one GUIDE run**: EFD/normalisation remains per sample, while the existing
+  testing set and all new samples use matrix LDA projection with the original
+  fold-1 loadings and means. This avoids restarting R, reloading the LDA
+  assets, reprojecting the testing set, and rerunning GUIDE for every file.
+  Required images are prepared before segmentation; existing images are
+  reused, and missing images are built only once. Results appear in a table
+  instead of figures, with per-file status, best prediction,
+  probability, and top-3 candidates. A segmentation or invalid-contour
+  failure is reported and the remaining files continue. Batch photos always
+  use automatic YOLOv8 + SAM3 prompting; rerun an incomplete detection in
+  single-photo mode to use the manual fallback. Batch classification always
+  treats samples as unknown and reports the top 3. This optimisation is
+  batching/vectorisation, not parallel sample processing.
 
-Both modes add an **EFD coefficients + LDA features CSV** download to the
-result card. `efd_lda_features_<sample>.csv` contains one row with the sample
-metadata, all 80 final normalised EFD coefficients (40 per cell, including
-`a1`, `b1`, and `c1`), and the 24 centred fold-1 LDA features. Coefficient
-columns are prefixed `dm_` or `pa2r_`; LD columns retain the `dm-LD*` and
-`pa2r-LD*` names used by GUIDE. These are the exact values used for the new
-sample's projection, not a reanalysis of the training set.
+Single-sample results include an **EFD coefficients + LDA features +
+classification CSV** download. `efd_lda_features_<sample>.csv` contains one
+row with 108 columns: sample metadata, all 80 final normalised EFD
+coefficients (40 per cell, including `a1`, `b1`, and `c1`), the 24 centred
+fold-1 LDA features, and `classification_result` as the final column.
+`sample_name` is derived from the input/contour filename. Coefficient columns
+are prefixed `dm_` or `pa2r_`; LD columns retain the `dm-LD*` and `pa2r-LD*`
+names used by GUIDE. These are the exact values used for the new sample's
+projection, not a reanalysis of the training set.
+
+A successful batch offers `efd_lda_features_batch.csv`. It contains one row
+per successful sample, in upload order, with the same 108-column schema and
+the predicted `classification_result` appended last. Failed samples remain
+visible in the results table but are not included in the combined CSV. If no
+sample succeeds, no batch CSV is offered.
 
 Automatic runs write `masks_<photo>/` (the segmented cells), the aligned
 photo `_aligned_<photo-stem>.png`, `_detections_<photo-stem>.json` (complete
@@ -74,10 +98,19 @@ retry with manual points.
 
 The server drives the same Docker images as the other frontends, binds to
 **localhost only**, passes the token to the container as an environment
-variable (never writes it to disk), and removes the workflow containers
-and images after each run. It keeps running until you stop it:
+variable (never writes it to disk), and removes run containers after each job.
+**Workflow images are retained and reused**, rather than depending solely on
+BuildKit cache; this prevents an avoidable R-package rebuild on the next run.
+It keeps running until you stop it:
 
     docker rm -f flywing-web
+
+If a Dockerfile or pipeline source changes, force rebuilt workflow images by
+starting the web app with `FLYWING_REBUILD_IMAGES=1 ./start_web.sh` on
+macOS/Linux. On PowerShell, set `$env:FLYWING_REBUILD_IMAGES = "1"` before
+running `start_web.ps1`. Restart normally afterward. Alternatively, remove
+only the affected workflow image with `docker rmi flywing-workflow` or
+`docker rmi flywing-segment`; the next run will rebuild that missing image.
 
 Requires Docker Desktop or any Docker Engine with the standard
 `/var/run/docker.sock` (all desktop installs have it).
@@ -168,7 +201,9 @@ launchers.
 | `segment_wing_github.py` / `Dockerfile.segment_github` | Alternative segmentation image using the **official GitHub SAM3** (see below) |
 | `Dockerfile.workflow` | Classification image (ubuntu:22.04, R, Momocs 1.5.0, GUIDE) |
 | `run_workflow.sh` | Classification entrypoint — orchestrates EFD → LDA → GUIDE |
-| `process_features.R`, `normalisation_scale_rotate_phase.R` | Feature extraction & normalisation |
+| `process_features.R`, `normalisation_scale_rotate_phase.R` | Established single-sample feature extraction & normalisation (unchanged) |
+| `process_features_batch.R`, `run_workflow_batch.sh`, `parse_guide_batch.py` | Ordered batch EFD/LDA export, one GUIDE run, per-file errors, and multi-row prediction parsing |
+| `test_parse_guide_batch.py` | Dependency-free multi-row GUIDE parser tests — `python3 test_parse_guide_batch.py` |
 | `lda_loadings_fold_1_{dm,pa2r}.txt`, `mean_ld_train_fd_1_{dm,pa2r}.rds` | Fold-1 LDA model pieces |
 | `dm_testing.csv`, `pa2r_testing.csv` | Fold-1 testing set (130 samples) |
 | `guide_input/…` | GUIDE base data, command file, variable description |
@@ -203,7 +238,24 @@ docker build --platform linux/amd64 -f Dockerfile.workflow -t flywing-workflow .
 docker run --rm --platform linux/amd64 -v "$PWD:/work" \
   -e FEATURE_CSV=/work/efd_lda_features_bkarnyi.csv \
   flywing-workflow contours_coordinates_bkarnyi.csv B.karnyi
-# The combined EFD/LDA export is now ./efd_lda_features_bkarnyi.csv
+# Raw EFD/LDA export: ./efd_lda_features_bkarnyi.csv
+# The direct R/CLI export has 107 columns (no classification_result column).
+```
+
+Batch classification (one R/LDA/GUIDE invocation for all valid CSVs):
+
+```bash
+printf '%s\n' \
+  /work/contours_coordinates_bkarnyi.csv \
+  /work/contours_coordinates_second.csv > _batch_contours.txt
+docker run --rm --platform linux/amd64 -v "$PWD:/work" \
+  -e FEATURE_CSV=/work/efd_lda_features_batch.csv \
+  -e PREDICTIONS_JSON=/work/_batch_predictions.json \
+  -e BATCH_STATUS_TSV=/work/_batch_feature_status.tsv \
+  --entrypoint /app/run_workflow_batch.sh flywing-workflow \
+  /work/_batch_contours.txt
+# Raw batch features: 107 columns; predictions: _batch_predictions.json
+# The web layer appends classification_result to make the 108-column download.
 ```
 
 Segmentation (native architecture, weights volume, first run downloads):
@@ -229,14 +281,19 @@ docker run --rm -v "$PWD:/work" -w /work \
 
 ## Clean up
 
-Containers and workflow images are removed automatically after each run. The web
-server (`flywing-web`) keeps running until you stop it with
-`docker rm -f flywing-web` (its image can then be removed with
-`docker rmi flywing-web`). What stays:
+Run containers are removed automatically after each job. The web server
+(`flywing-web`) keeps running until you stop it with
+`docker rm -f flywing-web`. What stays:
 
-- the **build cache** (fast rebuilds) — free with `docker builder prune`;
+- the **workflow images** `flywing-workflow` and `flywing-segment` (avoid
+  rebuilding dependencies) — free with
+  `docker rmi flywing-workflow flywing-segment`;
+- the **build cache** (fast rebuilds when images are missing) — free with
+  `docker builder prune`; pruning cache after removing images can require the
+  full R-package installation again;
 - the **weights volume** `flywing-sam3-cache` (avoid re-downloading 3.4 GB) —
   free with `docker volume rm flywing-sam3-cache`;
 - your samples and the small QC/feature artifacts (`contours_coordinates*.csv`,
   `efd_lda_features_*.csv`, `masks_*/`, `_detections_*.json`,
-  `_aligned_*.png`, `_prompts_*.json`).
+  `_aligned_*.png`, `_prompts_*.json`, and internal `_batch_*` manifest,
+  prediction, and per-file status files).

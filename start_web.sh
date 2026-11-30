@@ -10,7 +10,7 @@
 #
 # The server keeps running until you stop it:
 #     docker rm -f flywing-web
-# (the SAM3 weights volume and the build caches are kept)
+# (the SAM3 weights volume, workflow images, and build caches are kept)
 # --------------------------------------------------------------
 set -e
 cd "$(dirname "$0")"
@@ -33,6 +33,7 @@ docker run -d --name "$IMAGE" \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v "$PWD:/app/work" \
   -e "WORK_HOST_PATH=$PWD" \
+  -e "FLYWING_REBUILD_IMAGES=${FLYWING_REBUILD_IMAGES:-0}" \
   -p "127.0.0.1:$PORT:$PORT" \
   "$IMAGE"
 
