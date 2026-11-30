@@ -38,9 +38,14 @@ Skip the segmentation stage: classify the CSV directly (GUI mode 2).
 
 `start_web.sh` (macOS/Linux) or `start_web.ps1` (Windows) builds a small
 Flask container (~325 MB) and opens the workflow in your browser:
-
-    ./start_web.sh        # or:  powershell -ExecutionPolicy Bypass -File .\start_web.ps1
+###Windows
+    
+    powershell -ExecutionPolicy Bypass -File .\start_web.ps1
     → http://localhost:8080
+
+###macOS/Linux
+
+    ./start_web.sh
 
 The page offers three modes:
 
