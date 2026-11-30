@@ -57,6 +57,13 @@
   .artifacts { margin-top:10px; font-size:13px; }
   .artifacts a { color:#2563eb; }
   .ok { color:var(--green); } .err { color:var(--red); }
+  .tablewrap { overflow-x:auto; margin-top:12px; }
+  #batchTable { width:100%; border-collapse:collapse; font-size:12px; text-align:left; }
+  #batchTable th, #batchTable td { padding:8px; border-bottom:1px solid var(--line);
+         vertical-align:top; }
+  #batchTable th { background:#f8fafc; white-space:nowrap; }
+  #batchTable td:last-child { min-width:220px; }
+  #batchSummary { font-size:14px; margin-bottom:8px; }
   .hidden { display:none; }
 </style>
 </head>
@@ -72,6 +79,7 @@
     <div class="tabs">
       <div class="tab active" id="tab1" onclick="setMode(1)">Segment a wing photo, then identify</div>
       <div class="tab" id="tab2" onclick="setMode(2)">Classify an existing contour CSV</div>
+      <div class="tab" id="tab3" onclick="setMode(3)">Batch process files</div>
     </div>
 
     <div id="panel1">
@@ -129,7 +137,26 @@
       </div>
     </div>
 
-    <div class="row">
+    <div id="panel3" class="hidden">
+      <div class="row">
+        <label>Batch files</label>
+        <input type="file" id="batchInput" multiple
+               accept=".csv,.png,.jpg,.jpeg,.tif,.tiff,.bmp"
+               onchange="uploadBatch(this)">
+        <span class="hint" id="batchHint">multiple wing photos and/or contour CSVs</span>
+      </div>
+      <div class="hint">Photos use automatic YOLOv8 + SAM3 prompts and are segmented
+        sequentially. All valid contours then share one matrix-LDA + GUIDE run.
+        A failed file is reported in the table and the remaining files continue.
+        For manual prompt fallback, process that photo in single-photo mode.</div>
+      <div class="row">
+        <label>Hugging Face API token</label>
+        <input type="password" id="batchToken" placeholder="hf_...(empty = use cached weights)">
+        <span class="hint">needed only when the batch includes photos</span>
+      </div>
+    </div>
+
+    <div class="row" id="speciesRow">
       <label>Species</label>
       <select id="species">
         {% for s in species %}
@@ -162,6 +189,17 @@
       <div id="overlays"></div>
       <div class="artifacts" id="artifacts"></div>
     </div>
+    <div id="batchResult" class="hidden">
+      <div id="batchSummary"></div>
+      <div class="artifacts" id="batchArtifacts"></div>
+      <div class="tablewrap">
+        <table id="batchTable">
+          <thead><tr><th>File</th><th>Type</th><th>Status</th>
+            <th>Classification</th><th>Probability</th><th>Top 3 / detail</th></tr></thead>
+          <tbody id="batchRows"></tbody>
+        </table>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -169,6 +207,7 @@
 const SPECIES = {{ species | tojson }};
 const UNKNOWN = SPECIES[0];
 let mode = 1, photo = null, csv = null, running = false;
+let batchFiles = [];
 let manualMode = false;
 let points = {pa2r: [], dm: []};
 let stageIdx = 0;                    // 0 = pa2r, 1 = dm
@@ -184,11 +223,16 @@ const $ = (id) => document.getElementById(id);
 const speciesSel = $("species");   // options are rendered server-side
 
 function setMode(m) {
+  if (running) return;
   mode = m;
   $("tab1").classList.toggle("active", m === 1);
   $("tab2").classList.toggle("active", m === 2);
+  $("tab3").classList.toggle("active", m === 3);
   $("panel1").classList.toggle("hidden", m !== 1);
   $("panel2").classList.toggle("hidden", m !== 2);
+  $("panel3").classList.toggle("hidden", m !== 3);
+  $("speciesRow").classList.toggle("hidden", m === 3);
+  $("btnRun").textContent = m === 3 ? "Run batch" : "Run identification";
   refreshRunState();
 }
 
@@ -222,6 +266,41 @@ async function uploadCsv(input) {
   csv = j.name; photo = null;
   $("csvHint").innerHTML = "<span class='ok'>\u2713 " + csv + "</span>";
   refreshRunState();
+}
+
+async function uploadBatch(input) {
+  const files = Array.from(input.files || []);
+  if (!files.length || running) return;
+  const supported = new Set([".csv", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"]);
+  const bad = files.find(f => !supported.has(f.name.slice(f.name.lastIndexOf(".")).toLowerCase()));
+  if (bad) { $("batchHint").textContent = "Unsupported file: " + bad.name; return; }
+
+  batchFiles = [];
+  input.disabled = true;
+  $("batchHint").textContent = "Uploading 0/" + files.length + "…";
+  refreshRunState();
+  try {
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      const ext = f.name.slice(f.name.lastIndexOf(".")).toLowerCase();
+      const kind = ext === ".csv" ? "csv" : "photo";
+      const fd = new FormData();
+      fd.append("file", f); fd.append("kind", kind); fd.append("batch", "1");
+      const r = await fetch("/api/upload", {method: "POST", body: fd});
+      const j = await r.json();
+      if (!j.ok) throw new Error(f.name + ": " + j.error);
+      batchFiles.push({name: j.name, kind: j.kind});
+      $("batchHint").textContent = "Uploading " + (i + 1) + "/" + files.length + "…";
+    }
+    $("batchHint").innerHTML = "<span class='ok'>\u2713 " + batchFiles.length +
+      " file(s) ready</span>";
+  } catch (err) {
+    batchFiles = [];
+    $("batchHint").textContent = "Batch upload failed — " + err.message;
+  } finally {
+    input.disabled = false;
+    refreshRunState();
+  }
 }
 
 function toggleManualMode() {
@@ -298,27 +377,32 @@ function pointsComplete() {
 function refreshRunState() {
   const ok = !running && (mode === 1
     ? !!(photo && (!manualMode || pointsComplete()))
-    : !!csv);
+    : mode === 2 ? !!csv : batchFiles.length > 0);
   $("btnRun").disabled = !ok;
   $("runHint").textContent = running ? ""
     : (mode === 1 && photo && manualMode && !pointsComplete())
       ? "click the 6 fallback prompt points on the photo first"
       : (mode === 1 && photo && !manualMode)
         ? "ready — YOLOv8 will locate both cells automatically"
-        : "";
+        : mode === 3 && batchFiles.length
+          ? batchFiles.length + " file(s) queued; results will appear in a table"
+          : "";
 }
 
 // ---------------------------------------------------------------- run + poll
 let cursor = 0, timer = null;
 async function run() {
-  const payload = {mode: String(mode), species: "", token: $("token").value.trim()};
-  if (payload.species === UNKNOWN) payload.species = "";
+  const selectedSpecies = speciesSel.value === UNKNOWN ? "" : speciesSel.value;
+  const payload = {mode: String(mode), species: mode === 3 ? "" : selectedSpecies,
+    token: mode === 3 ? $("batchToken").value.trim() : $("token").value.trim()};
   if (mode === 1) {
     payload.photo = photo;
     payload.prompt_mode = manualMode ? "manual" : "auto";
     if (manualMode) payload.points = points_json();
-  } else {
+  } else if (mode === 2) {
     payload.csv = csv;
+  } else {
+    payload.files = batchFiles;
   }
   const r = await fetch("/api/run", {
     method: "POST", headers: {"Content-Type": "application/json"},
@@ -329,6 +413,8 @@ async function run() {
   $("log").textContent = "";
   $("phase").textContent = "starting";
   $("resultCard").classList.add("hidden");
+  $("batchRows").replaceChildren();
+  $("batchArtifacts").innerHTML = "";
   refreshRunState();
   timer = setInterval(poll, 1200);
 }
@@ -345,6 +431,7 @@ async function poll() {
   $("log").scrollTop = $("log").scrollHeight;
   cursor = j.offset;
   $("phase").textContent = j.phase || j.state;
+  if (mode === 3 && (j.batch_rows || []).length) renderBatchRows(j.batch_rows);
   if (j.state === "running") return;
   clearInterval(timer); running = false; refreshRunState();
   if (j.state === "error") {
@@ -361,9 +448,55 @@ async function poll() {
   showResult(j);
 }
 
+function batchCell(row, text, className) {
+  const cell = document.createElement("td");
+  cell.textContent = text;
+  if (className) cell.className = className;
+  row.appendChild(cell);
+}
+
+function renderBatchRows(rows) {
+  $("resultCard").classList.remove("hidden");
+  $("result").classList.add("hidden");
+  $("batchResult").classList.remove("hidden");
+  const body = $("batchRows");
+  body.replaceChildren();
+  rows.forEach(item => {
+    const tr = document.createElement("tr");
+    batchCell(tr, item.input || "—");
+    batchCell(tr, item.kind === "photo" ? "photo" : "contour CSV");
+    batchCell(tr, item.status || "queued",
+      item.status === "done" ? "ok" : item.status === "error" ? "err" : "");
+    batchCell(tr, item.classification_result || "—");
+    batchCell(tr, typeof item.probability === "number"
+      ? item.probability.toFixed(4) : "—");
+    const detail = item.error || (item.top3 || []).map((t, i) =>
+      (i + 1) + ". " + t[0] + " (" + Number(t[1]).toFixed(4) + ")").join("; ");
+    batchCell(tr, detail || "—", item.error ? "err" : "");
+    body.appendChild(tr);
+  });
+  const finished = rows.filter(r => r.status === "done" || r.status === "error").length;
+  $("batchSummary").textContent = finished + "/" + rows.length + " file(s) finished";
+}
+
+function showBatchResult(j) {
+  const rows = j.batch_rows || [];
+  renderBatchRows(rows);
+  const r = j.result;
+  $("batchSummary").textContent = r.successful + " succeeded · " + r.failed +
+    " failed · " + r.total + " total";
+  const a = j.artifacts || {};
+  $("batchArtifacts").innerHTML = a.batch_csv
+    ? "<a href='/files/" + a.batch_csv + "?download'>Download batch EFD coefficients + LDA features + classification CSV</a>"
+    : "<span class='err'>No successful samples; no combined CSV was created.</span>";
+}
+
 function showResult(j) {
   $("resultCard").classList.remove("hidden");
   const r = j.result;
+  if (r.mode === "batch") { showBatchResult(j); return; }
+  $("result").classList.remove("hidden");
+  $("batchResult").classList.add("hidden");
   if (r.mode === "known") {
     $("resSpecies").textContent = r.predicted || "\u2014";
     $("prob").textContent = r.prob != null
@@ -392,7 +525,7 @@ function showResult(j) {
   } else { $("overlays").innerHTML = ""; }
   const links = [];
   if (a.csv) links.push("<a href='/files/" + a.csv + "?download'>contour CSV</a>");
-  if (a.features_csv) links.push("<a href='/files/" + a.features_csv + "?download'>EFD coefficients + LDA features CSV</a>");
+  if (a.features_csv) links.push("<a href='/files/" + a.features_csv + "?download'>EFD coefficients + LDA features + classification CSV</a>");
   if (a.detections) links.push("<a href='/files/" + a.detections + "?download'>YOLO detections JSON</a>");
   if (a.aligned_image) links.push("<a href='/files/" + a.aligned_image + "?download'>aligned image</a>");
   if (a.overlay_pa2r) links.push("<a href='/files/qc_overlay_pa2r.png?download'>overlay pa<sub>2</sub>r</a>");
@@ -403,7 +536,7 @@ function showResult(j) {
 async function cancelRun() {
   if (!running) return;
   await fetch("/api/cancel", {method: "POST"});
-  $("log").textContent += "\n\u2026 stopping (containers removed) \u2026\n";
+  $("log").textContent += "\n\u2026 stopping the active build/process and containers \u2026\n";
 }
 </script>
 </body>
